@@ -1213,6 +1213,14 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                         tokenizer: context.tokenizer)
                                 )
                             }
+                            // Response text streams as it is produced, except
+                            // when a schema is in play: there this generation is
+                            // only a probe for whether the model wants a tool,
+                            // and `runSchemaGeneration` below regenerates the
+                            // answer under the grammar into the same entry.
+                            // Streaming the probe would prepend unconstrained
+                            // prose to the schema-conforming output.
+                            let streamResponse = schemaJSON == nil
                             let result = try await runAllowedToolGeneration(
                                 input: toolAwareInput,
                                 toolSpecs: toolSpecs,
@@ -1220,7 +1228,9 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                 requestedMaxTokens: requestedMaxTokens,
                                 requestedTemperature: request.generationOptions.temperature,
                                 samplingConfiguration: requestedSamplingConfiguration,
+                                entryID: entryID,
                                 reasoningEntryID: reasoningEntryID,
+                                streamResponse: streamResponse,
                                 context: context,
                                 channel: channel)
 
@@ -1241,6 +1251,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                         into: channel)
                                 }
                             } else if let schemaJSON {
+                                // The probe's prose is intentionally dropped; it
+                                // does not conform to the requested schema.
                                 try await runSchemaGeneration(
                                     schemaJSON: schemaJSON,
                                     input: input,
@@ -1249,13 +1261,10 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                     entryID: entryID,
                                     context: context,
                                     channel: channel)
-                            } else {
-                                await Self.emit(
-                                    text: result.responseText,
-                                    entryID: entryID,
-                                    destination: .response,
-                                    into: channel)
                             }
+                            // No trailing branch: with no schema, the response
+                            // was already emitted incrementally during
+                            // generation.
                             if schemaJSON == nil || !result.toolCalls.isEmpty
                                 || result.endedInsideReasoning
                             {
@@ -1472,7 +1481,9 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             }
         }
 
-        private struct AllowedToolGenerationResult {
+        /// Internal rather than private so unit tests can drive
+        /// `consumeAllowedEvents` directly.
+        struct AllowedToolGenerationResult {
             var responseText = ""
             var toolCalls: [MLXLMCommon.ToolCall] = []
             var completionInfo: GenerateCompletionInfo?
@@ -1487,7 +1498,9 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             requestedMaxTokens: Int?,
             requestedTemperature: Double?,
             samplingConfiguration: MLXSamplingConfiguration?,
+            entryID: String,
             reasoningEntryID: String,
+            streamResponse: Bool,
             context: ModelContext,
             channel: LanguageModelExecutorGenerationChannel
         ) async throws -> AllowedToolGenerationResult {
@@ -1514,13 +1527,18 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                         }
                         detokenizer.append(token: token)
                         if let chunk = detokenizer.next() {
-                            let reasoningChunks = consumeAllowedEvents(
-                                router.process(chunk), result: &result)
-                            for text in reasoningChunks {
+                            let chunks = Self.consumeAllowedEvents(
+                                router.process(chunk),
+                                streamResponse: streamResponse,
+                                result: &result)
+                            for emitted in chunks {
                                 await Self.emit(
-                                    text: text,
-                                    entryID: reasoningEntryID,
-                                    destination: .reasoning,
+                                    text: emitted.text,
+                                    entryID: Self.entryID(
+                                        for: emitted.destination,
+                                        response: entryID,
+                                        reasoning: reasoningEntryID),
+                                    destination: emitted.destination,
                                     into: channel)
                                 try Task.checkCancellation()
                             }
@@ -1536,35 +1554,64 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             }
 
             await task.value
-            let finalReasoningChunks = consumeAllowedEvents(
-                router.finish(), result: &result)
-            for text in finalReasoningChunks {
+            let finalChunks = Self.consumeAllowedEvents(
+                router.finish(),
+                streamResponse: streamResponse,
+                result: &result)
+            for chunk in finalChunks {
                 await Self.emit(
-                    text: text,
-                    entryID: reasoningEntryID,
-                    destination: .reasoning,
+                    text: chunk.text,
+                    entryID: Self.entryID(
+                        for: chunk.destination,
+                        response: entryID,
+                        reasoning: reasoningEntryID),
+                    destination: chunk.destination,
                     into: channel)
             }
             result.endedInsideReasoning = router.isInsideReasoning
             return result
         }
 
-        private func consumeAllowedEvents(
+        /// Response and reasoning live in separate transcript entries, so each
+        /// destination carries its own entry id.
+        private static func entryID(
+            for destination: GenerationEvent.Destination,
+            response: String,
+            reasoning: String
+        ) -> String {
+            switch destination {
+            case .response: response
+            case .reasoning: reasoning
+            }
+        }
+
+        /// Text the router produced this step, in model order, each paired with
+        /// the channel it belongs to.
+        ///
+        /// Response text is returned for emission only when `streamResponse` is
+        /// set. It is accumulated into `result` either way: the schema path
+        /// still needs the full text to decide whether the model answered
+        /// instead of calling a tool.
+        static func consumeAllowedEvents(
             _ events: [AllowedToolOutputRouter.Event],
+            streamResponse: Bool,
             result: inout AllowedToolGenerationResult
-        ) -> [String] {
-            var reasoningChunks: [String] = []
+        ) -> [(text: String, destination: GenerationEvent.Destination)] {
+            var chunks: [(text: String, destination: GenerationEvent.Destination)] = []
             for event in events {
                 switch event {
                 case .reasoning(let text):
-                    reasoningChunks.append(text)
+                    chunks.append((text, .reasoning))
                 case .response(let text):
                     result.responseText += text
+                    if streamResponse {
+                        chunks.append((text, .response))
+                    }
                 case .toolCall(let call):
                     result.toolCalls.append(call)
                 }
             }
-            return reasoningChunks
+            return chunks
         }
 
         private func emitAllowedUsage(
